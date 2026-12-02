@@ -140,6 +140,8 @@ def init_session() -> None:
         st.session_state.cycle_shift = secrets.randbelow(MAX_CYCLE_SHIFT + 1)
     if "attempts" not in st.session_state:
         st.session_state.attempts = []
+    if "injection_guesses" not in st.session_state:
+        st.session_state.injection_guesses = len(st.session_state.attempts)
     if "last_result" not in st.session_state:
         st.session_state.last_result = None
     if "baseline_seen" not in st.session_state:
@@ -165,6 +167,7 @@ def clear_run(new_shift: bool = False) -> None:
     if new_shift:
         st.session_state.cycle_shift = (st.session_state.cycle_shift + 1 + secrets.randbelow(MAX_CYCLE_SHIFT)) % (MAX_CYCLE_SHIFT + 1)
     st.session_state.attempts = []
+    st.session_state.injection_guesses = 0
     st.session_state.last_result = None
     st.session_state.baseline_seen = False
     st.session_state.learning_feedback = None
@@ -285,7 +288,8 @@ with st.sidebar:
     if st.session_state.password_choice != st.session_state.chosen_password:
         st.session_state.chosen_password = st.session_state.password_choice
         clear_run()
-    st.caption("The lesson is about a timing fault, not guessing the password. Glitch attempts are unlimited.")
+    st.caption("The first three Inject Glitch submissions are free. Each later submission deducts "
+               "5 points from the 60-point attempt score, down to zero. Run baseline is free.")
     if st.button("🔄 New challenge / new trigger alignment", use_container_width=True):
         clear_run(new_shift=True)
         st.rerun()
@@ -306,10 +310,7 @@ shift = st.session_state.cycle_shift
 st.markdown("**Your task:** Make the simulated target accept the incorrect password. "
             "Test settings, read the clock/timing evidence, then explain what caused each result.")
 
-metric_a, metric_b, metric_c = st.columns(3)
-metric_a.metric("Glitch attempts", len(st.session_state.attempts))
-metric_b.metric("Successful attempts", sum(r["status"] == "SUCCESS" for r in st.session_state.attempts))
-metric_c.metric("Current target response", st.session_state.last_result.status if st.session_state.last_result else "Not tested")
+metrics = st.container()
 
 left, right = st.columns([0.87, 1.13], gap="large")
 with left:
@@ -326,6 +327,7 @@ with left:
                         min_value=0, max_value=MAX_EXT_OFFSET, step=1, key="glitch_cycle")
         submitted = st.form_submit_button("⚡ Inject Glitch", use_container_width=True, type="primary")
     if submitted:
+        st.session_state.injection_guesses += 1
         if width == 0.0 or offset == 0.0:
             st.session_state.last_result = run_baseline(pwd, shift)
             st.session_state.baseline_seen = True
@@ -444,61 +446,80 @@ st.subheader("4. Explain what happened")
 st.write("Finding SUCCESS is only part of the task. First interpret the timing behavior, "
          "then predict one untested setting.")
 
-with st.form("learning_check"):
-    mcq_answers = []
-    for i, (question, _, _) in enumerate(MCQ_BANK, start=1):
-        mcq_answers.append(st.radio(
-            question, st.session_state.mcq_options[i - 1],
-            index=None, key=f"conceptual_q{i}"
-        ))
+if st.session_state.learning_feedback is None:
+    with st.form("learning_check"):
+        mcq_answers = []
+        for i, (question, _, _) in enumerate(MCQ_BANK, start=1):
+            mcq_answers.append(st.radio(
+                question, st.session_state.mcq_options[i - 1],
+                index=None, key=f"conceptual_q{i}"
+            ))
 
-    # One prediction per challenge, chosen from ten cases in PREDICTION_BANK.
-    probe, target_name = st.session_state.quiz_prediction
-    st.write(f"**Prediction:** Suppose the injected pulse has width **{probe.width_ns:.2f}**, "
-             f"offset **{probe.offset_ns:.1f}**, and targets the **{target_name}** operation. "
-             "What will the model report?")
-    prediction = st.radio(
-        "Predicted outcome", ["NORMAL", "RESET", "SUCCESS"],
-        index=None, horizontal=True, key="prediction"
-    )
+        # One prediction per challenge, chosen from ten cases in PREDICTION_BANK.
+        probe, target_name = st.session_state.quiz_prediction
+        st.write(f"**Prediction:** Suppose the injected pulse has width **{probe.width_ns:.2f}**, "
+                 f"offset **{probe.offset_ns:.1f}**, and targets the **{target_name}** operation. "
+                 "What will the model report?")
+        prediction = st.radio(
+            "Predicted outcome", ["NORMAL", "RESET", "SUCCESS"],
+            index=None, horizontal=True, key="prediction"
+        )
 
-    explanation = st.text_area("Explain your prediction using the waveform and timing rules",
-                               placeholder="Explain your prediction and the relevant timing behavior...",
-                               height=105, key="why_region")
-    check = st.form_submit_button("Check learning answers", type="primary")
+        explanation = st.text_area("Explain your prediction using the waveform and timing rules",
+                                   placeholder="Explain your prediction and the relevant timing behavior...",
+                                   height=105, key="why_region")
+        st.caption("Each concept question is worth 5 points. The prediction and written reasoning "
+                   "are worth 10 points each. Submit once per challenge.")
+        check = st.form_submit_button("Submit learning answers", type="primary")
 
-if check:
-    if any(answer is None for answer in mcq_answers) or prediction is None or not explanation.strip():
-        st.warning("Answer all four concept questions, make one prediction, and write a brief explanation.")
-    else:
-        mcq_results = [
-            (selected, correct_answer)
-            for selected, (_, _, correct_answer) in zip(mcq_answers, MCQ_BANK)
-        ]
-        actual = inject(probe, pwd, shift)
-        correct = sum(selected == answer for selected, answer in mcq_results)
-        correct += int(prediction == actual.status)
-        st.session_state.learning_feedback = {
-            "score": correct,
-            "mcqs": mcq_results,
-            "prediction": (prediction, actual, probe, target_name),
-            "explanation": explanation,
-        }
+    if check:
+        if any(answer is None for answer in mcq_answers) or prediction is None or not explanation.strip():
+            st.warning("Answer all four concept questions, make one prediction, and write a brief explanation.")
+        else:
+            mcq_results = [
+                (selected, correct_answer)
+                for selected, (_, _, correct_answer) in zip(mcq_answers, MCQ_BANK)
+            ]
+            actual = inject(probe, pwd, shift)
+            st.session_state.learning_feedback = {
+                "mcqs": mcq_results,
+                "prediction": (prediction, actual, probe, target_name),
+                "explanation": explanation,
+            }
+            st.rerun()
 
-if st.session_state.learning_feedback is not None:
-    feedback = st.session_state.learning_feedback
-    score = feedback["score"]
-    st.info(f"Concept and prediction score: **{score}/5**. "
-            "Your written explanation needs instructor/peer review; it is not automatically graded.")
+feedback = st.session_state.learning_feedback
+guesses = st.session_state.injection_guesses
+attempt_points = max(0, 60 - 5 * max(0, guesses - 3))
 
-    for i, (selected, answer) in enumerate(feedback["mcqs"], start=1):
-        result_text = "Correct" if selected == answer else "Incorrect"
-        st.write(f"**Question {i}: {result_text}.** Correct answer: {answer}")
+with metrics:
+    metric_a, metric_b, metric_c = st.columns(3)
+    metric_a.metric("Glitch guesses", guesses)
+    metric_b.metric("Successful attempts", sum(row["status"] == "SUCCESS" for row in st.session_state.attempts))
+    last_result = st.session_state.last_result
+    metric_c.metric("Current target response", last_result.status if last_result else "Not tested")
 
+quiz_points = 0
+if feedback is not None:
     selected, actual, probe, target_name = feedback["prediction"]
-    result_text = "Correct" if selected == actual.status else "Incorrect"
-    st.write(f"**Prediction: {result_text}.** Your answer: {selected}. "
+    concept_points = 5 * sum(selected_answer == answer for selected_answer, answer in feedback["mcqs"])
+    prediction_points = 10 * int(selected == actual.status)
+    quiz_points = concept_points + prediction_points
+    st.info(f"**Concept questions: {concept_points}/20. Prediction: {prediction_points}/10.** "
+            "Written reasoning is pending review.")
+    st.caption("Reasoning rubric: award up to 5 points for identifying the relevant model rule "
+               "and up to 5 points for correctly applying it to justify the predicted outcome. "
+               "Add the reasoning points to the displayed score to calculate the grade out of 100.")
+
+    for i, (selected_answer, answer) in enumerate(feedback["mcqs"], start=1):
+        points = 5 * int(selected_answer == answer)
+        st.write(f"**Question {i}: {points}/5.** Your answer: {selected_answer}. Correct answer: {answer}")
+
+    st.write(f"**Prediction: {prediction_points}/10.** Your answer: {selected}. "
              f"**Result: {actual.status}.** {actual.explanation}")
+
+    st.markdown("**Your submitted reasoning**")
+    st.text(feedback["explanation"])
 
     with st.container(border=True):
         st.markdown("**Example written answer — shown after submission**")
@@ -507,10 +528,20 @@ if st.session_state.learning_feedback is not None:
                  f"the model reports **{actual.status}**. "
                  f"{actual.explanation}")
 
-    if any(row["status"] == "SUCCESS" for row in st.session_state.attempts) and score == 5:
+    if any(row["status"] == "SUCCESS" for row in st.session_state.attempts) and quiz_points == 30:
         st.success("Challenge cleared: you found a useful glitch and correctly interpreted the model.")
     else:
         st.caption("To finish the challenge, also find a SUCCESS outcome and answer all five checks correctly.")
+
+with st.container(border=True):
+    st.markdown(
+        f"**Clock Glitch Game: {attempt_points} | Quiz Score: {quiz_points} "
+        f"| Final Score: {attempt_points + quiz_points}/100**"
+    )
+    if feedback is None:
+        st.caption("Submit Section 4 to earn quiz points.")
+    else:
+        st.caption("Current score before review of the written reasoning, worth up to 10 points.")
 
 st.divider()
 st.caption("**Technical source:** ChipWhisperer Fault 1.2 'Clock Glitching to Bypass Password' ")
